@@ -7,6 +7,8 @@ import dowel_wrapper
 assert dowel_wrapper is not None
 import dowel
 
+from omegaconf import OmegaConf
+
 import argparse
 import datetime
 import functools
@@ -23,6 +25,9 @@ else:
 
 import better_exceptions
 import numpy as np
+import minihack
+from envs.minihack_wrapper import MiniHackWrapper
+import gym
 
 better_exceptions.hook()
 
@@ -37,25 +42,33 @@ from garaged.src.garage.torch.modules import MLPModule
 
 from garagei.replay_buffer.path_buffer_ex import PathBufferEx
 from garagei.experiment.option_local_runner import OptionLocalRunner
+from garage.experiment import LocalRunner
 from garagei.sampler.option_multiprocessing_sampler import OptionMultiprocessingSampler
-from garagei.torch.modules.with_encoder import WithEncoder, Encoder
+from garagei.torch.modules.with_encoder import WithEncoder, Encoder, MiniHackEncoder
 from garagei.torch.modules.parameter_module import ParameterModule
 from garagei.torch.policies.policy_ex import PolicyEx
+from garagei.torch.policies.epsilon_greedy_policy import EpsilonGreedyPolicy
 from garagei.torch.q_functions.continuous_mlp_q_function_ex import ContinuousMLPQFunctionEx
 from garagei.torch.q_functions.discrete_mlp_q_function import DiscreteMLPQFunctionEx
 from garagei.torch.optimizers.optimizer_group_wrapper import OptimizerGroupWrapper
+from garage.torch.optimizers import OptimizerWrapper
 from garagei.torch.utils import xavier_normal_ex
 from garagei.envs.child_policy_env import ChildPolicyEnv
 from garagei.envs.consistent_normalized_env import consistent_normalize
 from garagei.torch.modules.gaussian_mlp_module_ex import GaussianMLPTwoHeadedModuleEx
 from garagei.torch.modules.categorical_mlp_module_ex import CategoricalMLPModuleEx
+from garage.torch.value_functions import GaussianMLPValueFunction
 
+from iod.og_ppo import PPO as PyTorch_PPO
+from iod.csf_ppo import CSF_PPO
 from iod.metra import METRA
 from iod.metra_sf import MetraSf
 from iod.dads import DADS
 from iod.ppo import PPO
 from iod.cic import CIC
 from iod.sac import SAC
+from iod.dqn import DQN
+from iod.csf_discrete import CSFDiscrete
 from iod.utils import get_normalizer_preset, get_gaussian_module_construction, get_log_dir, get_exp_name
 
 
@@ -149,6 +162,10 @@ def make_env(args: argparse.Namespace, max_path_length: int) -> Any:
         )
         cp_num_truncate_obs = 2
     
+    elif args.env.startswith('MiniHack'):
+        env = gym.make(args.env, observation_keys=("glyphs", "glyphs_crop",),)
+        env = MiniHackWrapper(env)
+
     else:
         raise NotImplementedError
 
@@ -161,7 +178,7 @@ def make_env(args: argparse.Namespace, max_path_length: int) -> Any:
     normalizer_kwargs = {}
 
     if normalizer_type == 'off':
-        env = consistent_normalize(env, normalize_obs=False, **normalizer_kwargs)
+        env = consistent_normalize(env, normalize_obs=False, convert_act_to_idx=(args.env.startswith('MiniHack') and args.algo=='ppo'), normalize_reward=False, **normalizer_kwargs)
     elif normalizer_type == 'preset':
         normalizer_name = args.env
         additional_dim = 0
@@ -234,7 +251,9 @@ def get_argparser():
         # Exploration & goal reaching environments
         'ant', 'half_cheetah', 'dmc_quadruped', 'dmc_humanoid', 'kitchen', 'robobin_image',
         # Hierarchical control environments
-        'ant_nav_prime', 'half_cheetah_hurdle', 'half_cheetah_goal', 'dmc_quadruped_goal', 'dmc_humanoid_goal'
+        'ant_nav_prime', 'half_cheetah_hurdle', 'half_cheetah_goal', 'dmc_quadruped_goal', 'dmc_humanoid_goal',
+        # Misc
+        'MiniHack-Room-5x5-v0', 'MiniHack-Room-Random-5x5-v0', 'MiniHack-Room-15x15-v0', 'MiniHack-Room-Random-15x15-v0', 'MiniHack-Corridor-R2-v0'
     ])
 
     # Training
@@ -259,7 +278,7 @@ def get_argparser():
         # CSF (our method) & skill discovery baseliens
         'metra', 'metra_sf', 'dads', 'cic',
         # Hierarchical control algorithms
-        'sac', 'ppo',
+        'sac', 'ppo', 'dqn', 'csf_discrete', 'csf_ppo'
     ], help="Specifies the algorithm to use for training.")
     parser.add_argument('--sac_tau', type=float, default=5e-3, help="Specifies exponential moving average coefficient.")
     parser.add_argument('--sac_lr_q', type=float, default=None)
@@ -338,6 +357,36 @@ def get_argparser():
     parser.add_argument('--aug', type=int, default=0, choices=[0, 1])
     parser.add_argument('--joint_train', type=int, default=1, choices=[0, 1])
 
+    # MiniHack encoder
+    parser.add_argument('--network_crop_dim', type=int, default=9)
+    parser.add_argument('--network_char_edim', type=int, default=16)
+    parser.add_argument('--network_color_edim', type=int, default=16)
+    parser.add_argument('--network_glyph_edim', type=int, default=8)
+    parser.add_argument('--network_crop_inter_filters', type=int, default=16)
+    parser.add_argument('--network_crop_num_layers', type=int, default=5)
+    parser.add_argument('--network_crop_out_filters', type=int, default=8)
+    parser.add_argument('--network_crop_kernel_size', type=int, default=3)
+    parser.add_argument('--network_crop_stride', type=int, default=1)
+    parser.add_argument('--network_crop_padding', type=int, default=1)
+    parser.add_argument('--network_msg_hdim', type=int, default=64)
+    parser.add_argument('--network_blstats_hdim', type=int, default=512) # old: 512
+    parser.add_argument('--network_inv_edim', type=int, default=32)
+    parser.add_argument('--network_inv_hdim', type=int, default=256) # old: 256
+    parser.add_argument('--network_use_inventory', type=int, default=1, choices=[0, 1])
+    parser.add_argument('--network_add_char_color', type=int, default=1, choices=[0, 1])
+    parser.add_argument('--network_add_norm_after_linear', type=int, default=1, choices=[0, 1])
+    parser.add_argument('--network_fix_initialization', type=int, default=0, choices=[0, 1])
+    parser.add_argument('--network_resnet_scale_channels', type=int, default=1)
+    parser.add_argument('--network_resnet_hdim', type=int, default=512)
+    parser.add_argument('--network_obs_frame_stack', type=int, default=1)
+    parser.add_argument('--network_obs_kernel_size', type=int, default=3)
+    parser.add_argument('--network_resnet_num_blocks', type=int, default=2) # old: 2
+    parser.add_argument('--network_obs_conv_blocks', type=int, default=2) # old: 2
+    parser.add_argument('--network_hdim', type=int, default=1024)
+    parser.add_argument('--network_policy_num_fc_layers', type=int, default=2) # old: 2
+    parser.add_argument('--network_resnet_num_layers', type=int, default=2)
+    parser.add_argument('--network_resnet_num_fc_layers', type=int, default=2) # old: 2
+
     return parser
 
 
@@ -374,6 +423,9 @@ def run(ctxt=None):
                 pixel_shape = env.ob_info['pixel_shape']
         else:
             pixel_shape = (64, 64, 3)
+
+        if args.env.startswith('MiniHack'):
+            pixel_shape = None
     else:
         pixel_shape = None
 
@@ -397,8 +449,14 @@ def run(ctxt=None):
     
     # If using pixel-based environments, we need to know the obs dimension *after* encoding
     if args.encoder:
-        def make_encoder(**kwargs):
-            return Encoder(pixel_shape=pixel_shape, **kwargs)
+        def make_encoder(encoder_type: str = 'cnn', **kwargs):
+            if encoder_type == 'cnn':
+                return Encoder(pixel_shape=pixel_shape, **kwargs)
+            elif encoder_type == 'minihack':
+                cfg = OmegaConf.create(kwargs)
+                return MiniHackEncoder(cfg, observation_space=env.spec.observation_space, preprocess_obs_in_forward=True)
+            else:
+                raise NotImplementedError
 
         def with_encoder(module, encoder=None):
             if encoder is None:
@@ -408,7 +466,41 @@ def run(ctxt=None):
             return WithEncoder(encoder=encoder, module=module)
 
         kwargs = {}
-        example_encoder = make_encoder(**kwargs)
+        if args.env.startswith('MiniHack'):
+            kwargs['network'] = dict()
+            kwargs['network']['crop_dim'] = args.network_crop_dim
+            kwargs['network']['char_edim'] = args.network_char_edim
+            kwargs['network']['color_edim'] = args.network_color_edim
+            kwargs['network']['glyph_edim'] = args.network_glyph_edim
+            kwargs['network']['crop_inter_filters'] = args.network_crop_inter_filters
+            kwargs['network']['crop_num_layers'] = args.network_crop_num_layers
+            kwargs['network']['crop_out_filters'] = args.network_crop_out_filters
+            kwargs['network']['crop_kernel_size'] = args.network_crop_kernel_size
+            kwargs['network']['crop_stride'] = args.network_crop_stride
+            kwargs['network']['crop_padding'] = args.network_crop_padding
+            kwargs['network']['msg_hdim'] = args.network_msg_hdim
+            kwargs['network']['blstats_hdim'] = args.network_blstats_hdim
+            kwargs['network']['inv_edim'] = args.network_inv_edim
+            kwargs['network']['inv_hdim'] = args.network_inv_hdim
+            kwargs['network']['use_inventory'] = args.network_use_inventory
+            kwargs['network']['add_char_color'] = args.network_add_char_color
+            kwargs['network']['add_norm_after_linear'] = args.network_add_norm_after_linear
+            kwargs['network']['fix_initialization'] = args.network_fix_initialization
+            kwargs['network']['resnet_scale_channels'] = args.network_resnet_scale_channels
+            kwargs['network']['resnet_num_layers'] = args.network_resnet_num_layers
+            kwargs['network']['resnet_hdim'] = args.network_resnet_hdim
+            kwargs['network']['obs_frame_stack'] = args.network_obs_frame_stack
+            kwargs['network']['obs_kernel_size'] = args.network_obs_kernel_size
+            kwargs['network']['resnet_num_blocks'] = args.network_resnet_num_blocks
+            kwargs['network']['obs_conv_blocks'] = args.network_obs_conv_blocks
+            kwargs['network']['hdim'] = args.network_hdim
+            kwargs['network']['policy_num_fc_layers'] = args.network_policy_num_fc_layers
+            kwargs['network']['resnet_num_fc_layers'] = args.network_resnet_num_fc_layers
+
+            example_encoder = make_encoder(encoder_type='minihack', **kwargs)
+        else:
+            example_encoder = make_encoder(encoder_type='cnn', **kwargs)
+
         module_obs_dim = example_encoder(torch.as_tensor(example_ob).float().unsqueeze(0)).shape[-1]
     else:
         module_obs_dim = obs_dim
@@ -435,11 +527,13 @@ def run(ctxt=None):
         module_cls = CategoricalMLPModuleEx
         module_kwargs.update(dict(
             categorical_distribution_cls=OneHotCategorical,
+            layer_normalization=True,
         ))
     elif args.policy_type == 'categorical':
         module_cls = CategoricalMLPModuleEx
         module_kwargs.update(dict(
             categorical_distribution_cls=OneHotCategorical,
+            layer_normalization=True,
         ))
     else:
         module_cls = GaussianMLPTwoHeadedModuleEx
@@ -452,7 +546,7 @@ def run(ctxt=None):
 
     policy_q_input_dim = module_obs_dim + args.dim_option
 
-    if args.algo in ['sac', 'ppo']:
+    if args.algo in ['sac', 'ppo', 'dqn']:
         policy_q_input_dim = module_obs_dim
 
     policy_module = module_cls(
@@ -461,7 +555,10 @@ def run(ctxt=None):
         **module_kwargs
     )
     if args.encoder:
-        policy_module = with_encoder(policy_module)
+        if args.env.startswith('MiniHack'):
+            policy_module = with_encoder(policy_module, encoder=example_encoder)
+        else:
+            policy_module = with_encoder(policy_module)
 
     policy_kwargs['module'] = policy_module
     option_policy = PolicyEx(**policy_kwargs)
@@ -482,11 +579,14 @@ def run(ctxt=None):
     )
     traj_encoder = module_cls(**module_kwargs)
     if args.encoder:
-        if args.spectral_normalization:
-            te_encoder = make_encoder(spectral_normalization=True)
+        if args.env.startswith('MiniHack'):
+            traj_encoder = with_encoder(traj_encoder, encoder=example_encoder)
         else:
-            te_encoder = None
-        traj_encoder = with_encoder(traj_encoder, encoder=te_encoder)    
+            if args.spectral_normalization:
+                te_encoder = make_encoder(spectral_normalization=True)
+            else:
+                te_encoder = None
+            traj_encoder = with_encoder(traj_encoder, encoder=te_encoder)    
 
 
     # ********************
@@ -625,13 +725,14 @@ def run(ctxt=None):
     qf1 = None
     qf2 = None
     log_alpha = None
-    if args.algo in ['metra', 'dads', 'sac', 'cic']:
+    if args.algo in ['metra', 'dads', 'sac', 'cic', 'dqn', 'csf_discrete']:
         if args.use_discrete_sac:
             qf1 = DiscreteMLPQFunctionEx(
                 obs_dim=policy_q_input_dim,
                 action_dim=action_dim,
                 hidden_sizes=master_dims,
                 hidden_nonlinearity=nonlinearity or torch.relu,
+                # layer_normalization=True,
             )
         else:
             qf1 = ContinuousMLPQFunctionEx(
@@ -641,7 +742,10 @@ def run(ctxt=None):
                 hidden_nonlinearity=nonlinearity or torch.relu,
             )
         if args.encoder:
-            qf1 = with_encoder(qf1)
+            if args.env.startswith('MiniHack'):
+                qf1 = with_encoder(qf1, encoder=example_encoder)
+            else:
+                qf1 = with_encoder(qf1)
 
         if args.use_discrete_sac:
             qf2 = DiscreteMLPQFunctionEx(
@@ -649,6 +753,7 @@ def run(ctxt=None):
                 action_dim=action_dim,
                 hidden_sizes=master_dims,
                 hidden_nonlinearity=nonlinearity or torch.relu,
+                # layer_normalization=True,
             )
         else:
             qf2 = ContinuousMLPQFunctionEx(
@@ -658,8 +763,15 @@ def run(ctxt=None):
                 hidden_nonlinearity=nonlinearity or torch.relu,
             )
         if args.encoder:
-            qf2 = with_encoder(qf2)
+            if args.env.startswith('MiniHack'):
+                qf2 = with_encoder(qf2, encoder=example_encoder)
+            else:
+                qf2 = with_encoder(qf2)
         log_alpha = ParameterModule(torch.Tensor([np.log(args.alpha)]))
+
+        # dqn specific
+        if args.algo == 'dqn' or args.algo == 'csf_discrete':
+            option_policy = EpsilonGreedyPolicy(env.spec, qf1, total_timesteps=1e7)
 
         optimizers.update({
             'qf': torch.optim.Adam([
@@ -681,7 +793,10 @@ def run(ctxt=None):
             output_dim=args.dim_option,
         )
         if args.encoder:
-            qf1 = with_encoder(qf1)
+            if args.env.startswith('MiniHack'):
+                qf1 = with_encoder(qf1, encoder=example_encoder)
+            else:
+                qf1 = with_encoder(qf1)
 
         qf2 = ContinuousMLPQFunctionEx(
             obs_dim=policy_q_input_dim,
@@ -691,7 +806,10 @@ def run(ctxt=None):
             output_dim=args.dim_option,
         )
         if args.encoder:
-            qf2 = with_encoder(qf2)
+            if args.env.startswith('MiniHack'):
+                qf2 = with_encoder(qf2, encoder=example_encoder)
+            else:
+                qf2 = with_encoder(qf2)
 
         log_alpha = ParameterModule(torch.Tensor([np.log(args.alpha)]))
         optimizers.update({
@@ -703,15 +821,22 @@ def run(ctxt=None):
             ])
         })
 
-    elif args.algo == 'ppo':
+    elif args.algo == 'ppo' or args.algo == 'csf_ppo':
         # TODO: Currently not support pixel obs
         vf = MLPModule(
             input_dim=policy_q_input_dim,
             output_dim=1,
             hidden_sizes=master_dims,
             hidden_nonlinearity=nonlinearity or torch.relu,
-            layer_normalization=False,
+            layer_normalization=True,
         )
+
+        if args.encoder:
+            if args.env.startswith('MiniHack'):
+                vf = with_encoder(vf, encoder=example_encoder)
+            else:
+                vf = with_encoder(vf)
+
         optimizers.update({
             'vf': torch.optim.Adam([
                 {'params': vf.parameters(), 'lr': _finalize_lr(args.lr_op)},
@@ -893,12 +1018,32 @@ def run(ctxt=None):
             aug=args.aug,
             joint_train=args.joint_train,
         )
+
     elif args.algo == 'sac':
         algo_kwargs.update(
             use_discrete_sac=args.use_discrete_sac,
         )
 
         algo = SAC(
+            **algo_kwargs,
+            **skill_common_args
+        )
+
+    elif args.algo == 'dqn':
+        algo = DQN(
+            **algo_kwargs,
+            **skill_common_args
+        )
+
+    elif args.algo == 'csf_discrete':
+        algo_kwargs.update(
+            log_sum_exp=args.log_sum_exp,
+            sample_new_z=args.sample_new_z,
+            num_negative_z=args.num_negative_z,
+            infonce_lam=args.infonce_lam,
+        )
+
+        algo = CSFDiscrete(
             **algo_kwargs,
             **skill_common_args
         )
@@ -947,6 +1092,45 @@ def run(ctxt=None):
             ppo_clip=0.2,
         )
 
+    elif args.algo == 'csf_ppo':
+        algo = CSF_PPO(
+            **algo_kwargs,
+            vf=vf,
+            gae_lambda=0.95,
+            ppo_clip=0.2,
+            infonce_lam=args.infonce_lam,
+            num_negative_z=args.num_negative_z,
+        )
+    
+        # value_function = GaussianMLPValueFunction(env_spec=env.spec,
+        #                                       hidden_sizes=(256, 256),
+        #                                       hidden_nonlinearity=torch.tanh,
+        #                                       output_nonlinearity=None)
+        
+        # value_function = with_encoder(value_function, encoder=example_encoder)
+
+        # policy_optimizer = OptimizerWrapper((torch.optim.Adam, dict(lr=2.5e-4)),
+        #                                 option_policy,
+        #                                 max_optimization_epochs=10,
+        #                                 minibatch_size=64)
+
+        # vf_optimizer = OptimizerWrapper((torch.optim.Adam, dict(lr=2.5e-4)),
+        #                                 value_function,
+        #                                 max_optimization_epochs=10,
+        #                                 minibatch_size=64)
+
+        # algo = PyTorch_PPO(
+        #     env_spec=env.spec,
+        #     policy=option_policy,
+        #     value_function=value_function,
+        #     policy_optimizer=policy_optimizer,
+        #     vf_optimizer=vf_optimizer,
+        #     max_path_length=50,
+        #     discount=0.99,
+        #     gae_lambda=0.95,
+        #     center_adv=True,
+        #     lr_clip_range=0.2
+        # )
     else:
         raise NotImplementedError
 

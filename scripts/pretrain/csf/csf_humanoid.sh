@@ -9,7 +9,7 @@ python3 -u -m run.train --run_group $job_name \
                         --max_path_length 200 \
                         --seed $seed \
                         --traj_batch_size 8 \
-                        --n_parallel 8 \
+                        --n_parallel 1 \
                         --normalizer_type off \
                         --video_skip_frames 2 \
                         --frame_stack 3 \

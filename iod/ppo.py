@@ -1,3 +1,5 @@
+from typing import List
+
 import torch
 from torch.nn import functional as F
 
@@ -8,7 +10,7 @@ from garagei import log_performance_ex
 from iod.iod import IOD
 import numpy as np
 
-from iod.utils import FigManager
+from iod.utils import record_video
 
 
 class PPO(IOD):
@@ -48,7 +50,7 @@ class PPO(IOD):
             epoch_data[key] = torch.tensor(np.concatenate(value, axis=0), dtype=torch.float32, device=self.device)
         return epoch_data
 
-    def _train_once_inner(self, path_data):
+    def _train_once_inner(self, path_data: List[np.ndarray]):
         # Update advantages
         valids = [len(traj) for traj in path_data['obs']]
         obs_flat = torch.tensor(np.concatenate(path_data['obs'], axis=0), dtype=torch.float32, device=self.device)
@@ -69,21 +71,36 @@ class PPO(IOD):
 
         epoch_data = self._flatten_data(path_data)
 
+        num_transitions = len(epoch_data['actions'])
         for _ in range(self._trans_optimization_epochs):
-            tensors = {}
-            v = self._get_mini_tensors(epoch_data)
+            idxs = list(range(num_transitions))
+            np.random.shuffle(idxs)
+            for i in range(0, num_transitions, self._trans_minibatch_size):
+                if (i + self._trans_minibatch_size) > num_transitions:
+                    break
 
-            loss_op_key = self._update_loss_op(tensors, v)
-            self._gradient_descent(
-                tensors[loss_op_key],
-                optimizer_keys=['option_policy'],
-            )
+                b_idxs = idxs[i:i + self._trans_minibatch_size]
 
-            loss_vf_key = self._update_loss_vf(tensors, v)
-            self._gradient_descent(
-                tensors[loss_vf_key],
-                optimizer_keys=['vf'],
-            )
+                tensors = {}
+                v = {}
+                for key, value in epoch_data.items():
+                    v[key] = value[b_idxs]
+
+                loss_op_key = self._update_loss_op(tensors, v)
+                self._gradient_descent(
+                    tensors[loss_op_key],
+                    optimizer_keys=['option_policy'],
+                    clip_gradient=True,
+                    model=self.option_policy,
+                )
+
+                loss_vf_key = self._update_loss_vf(tensors, v)
+                self._gradient_descent(
+                    tensors[loss_vf_key],
+                    optimizer_keys=['vf'],
+                    clip_gradient=True,
+                    model=self.vf,
+                )
 
         return tensors
 
@@ -93,7 +110,7 @@ class PPO(IOD):
 
         v_target = v['returns']
 
-        loss_vf = F.mse_loss(v_pred, v_target)
+        loss_vf = 0.5 * F.mse_loss(v_pred, v_target)
 
         tensors.update({
             'LossVf': loss_vf,
@@ -144,13 +161,25 @@ class PPO(IOD):
             env_update=dict(_action_noise_std=None),
         )
 
-        with FigManager(runner, 'TrajPlot_RandomZ') as fm:
-            runner._env.render_trajectories(
-                random_trajectories, np.zeros((self.num_random_trajectories, 3)), self.eval_plot_axis, fm.ax
+        # with FigManager(runner, 'TrajPlot_RandomZ') as fm:
+        #     runner._env.render_trajectories(
+        #         random_trajectories, np.zeros((self.num_random_trajectories, 3)), self.eval_plot_axis, fm.ax
+        #     )
+
+        if self.eval_record_video:
+            video_trajectories = self._get_trajectories(
+                runner,
+                sampler_key='local_option_policy',
+                extras=[{} for _ in range(6)],
+                worker_update=dict(
+                    _render=True,
+                    _deterministic_policy=True,
+                ),
             )
+            record_video(runner, 'Video_RandomZ', video_trajectories, skip_frames=self.video_skip_frames)
 
         eval_option_metrics = {}
-        eval_option_metrics.update(runner._env.calc_eval_metrics(random_trajectories, is_option_trajectories=True))
+        # eval_option_metrics.update(runner._env.calc_eval_metrics(random_trajectories, is_option_trajectories=True))
         with global_context.GlobalContext({'phase': 'eval', 'policy': 'option'}):
             log_performance_ex(
                 runner.step_itr,

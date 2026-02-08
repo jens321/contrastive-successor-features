@@ -1,9 +1,24 @@
+import sys
+import pdb
+
 import numpy as np
 import torch
 
 from garage.torch.distributions import TanhNormal
 from garage.torch.policies.stochastic_policy import StochasticPolicy
 
+class ForkedPdb(pdb.Pdb):
+    """A Pdb subclass that may be used
+    from a forked multiprocessing child
+
+    """
+    def interaction(self, *args, **kwargs):
+        _stdin = sys.stdin
+        try:
+            sys.stdin = open('/dev/stdin')
+            pdb.Pdb.interaction(self, *args, **kwargs)
+        finally:
+            sys.stdin = _stdin
 
 class PolicyEx(StochasticPolicy):
     def __init__(self,

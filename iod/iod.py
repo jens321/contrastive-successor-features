@@ -323,9 +323,11 @@ class IOD(RLAlgorithm):
     def _generate_option_extras(self, options):
         return [{'option': option} for option in options]
 
-    def _gradient_descent(self, loss, optimizer_keys):
+    def _gradient_descent(self, loss, optimizer_keys, clip_gradient: bool = False, model=None, clip_grad_val: float = 0.5):
         self._optimizer.zero_grad(keys=optimizer_keys)
         loss.backward()
+        if clip_gradient:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad_val)
         self._optimizer.step(keys=optimizer_keys)
 
     def _get_mini_tensors(self, epoch_data):

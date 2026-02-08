@@ -1,4 +1,7 @@
 import functools
+import time
+import sys
+import pdb
 import numpy as np
 from garage.experiment import deterministic
 
@@ -7,6 +10,18 @@ from garage.sampler import DefaultWorker
 
 from iod.utils import get_np_concat_obs
 
+class ForkedPdb(pdb.Pdb):
+    """A Pdb subclass that may be used
+    from a forked multiprocessing child
+
+    """
+    def interaction(self, *args, **kwargs):
+        _stdin = sys.stdin
+        try:
+            sys.stdin = open('/dev/stdin')
+            pdb.Pdb.interaction(self, *args, **kwargs)
+        finally:
+            sys.stdin = _stdin
 
 class OptionWorker(DefaultWorker):
     def __init__(
@@ -81,15 +96,6 @@ class OptionWorker(DefaultWorker):
         self._prev_extra = None
 
         self.goal_rep = None
-        if self._cur_extras is not None and 'traj_encoder' in self._cur_extras[0]:
-            traj_encoder = self._cur_extras[0]['traj_encoder'].to('cpu')
-            obs = self._prev_obs[..., :self._prev_obs.shape[-1] // 2]
-            self.obs_dim = obs.shape[-1]
-            self.goal = self._prev_obs[..., self._prev_obs.shape[-1] // 2:]
-            with torch.no_grad():
-                self.goal_rep = traj_encoder(torch.from_numpy(self.goal)).mean.numpy()
-            self._prev_obs = np.concatenate([obs, self.goal_rep], axis=-1)
-            self._cur_extra_keys = set()
 
         self.agent.reset()
 
@@ -103,6 +109,7 @@ class OptionWorker(DefaultWorker):
         """
         cur_max_path_length = self._max_path_length if self._max_path_length_override is None else self._max_path_length_override
         if self._path_length < cur_max_path_length:
+            # print(self._cur_extra_keys)
             if 'option' in self._cur_extra_keys:
                 cur_extra_key = 'option'
             else:
@@ -159,7 +166,7 @@ class OptionWorker(DefaultWorker):
                     next_o = np.concatenate([obs, self.goal_rep], axis=-1)
                 self._prev_obs = next_o
                 return False
-        self._terminals[-1] = True
+        # self._terminals[-1] = True
         self._lengths.append(self._path_length)
         if self.goal_rep is not None:
             self._last_observations.append(np.concatenate([self._prev_obs[..., :self.obs_dim], self.goal], axis=-1))
